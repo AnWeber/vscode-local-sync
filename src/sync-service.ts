@@ -2,14 +2,19 @@ import * as vscode from 'vscode';
 import * as provider from './data-provider';
 import { logger } from './initOutputChannel';
 
+const LOCK_RETRIES = 10;
+const LOCK_RETRY_DELAY = 500;
+const LOCK_STALE_AFTER = 60_000;
+
 export class SyncService {
-  #extensionFolder: vscode.Uri;
   #userFolder: vscode.Uri;
   #dataProviders: Array<provider.DataProvider>;
+  #extensionProvider: provider.ExtensionProvider;
 
   #isRestoring = false;
 
   backupTimer?: NodeJS.Timeout;
+  extensionBackupTimer?: NodeJS.Timeout;
   private backupDebounced = () => {
     if (this.#isRestoring) {
       return;
@@ -20,14 +25,26 @@ export class SyncService {
     }, 300);
   };
 
+  // extensions.json is written after the extension change event, so wait a bit before reading it
+  private extensionBackupDebounced = () => {
+    if (this.#isRestoring) {
+      return;
+    }
+    clearTimeout(this.extensionBackupTimer);
+    this.extensionBackupTimer = setTimeout(() => {
+      void this.backup({ providerId: provider.ExtensionProviderId });
+    }, 2000);
+  };
+
   constructor(context: vscode.ExtensionContext) {
-    this.#extensionFolder = vscode.Uri.joinPath(context.extensionUri, '..', 'extensions.json');
+    const extensionsFile = vscode.Uri.joinPath(context.extensionUri, '..', 'extensions.json');
     this.#userFolder = this.getUserfolder(context);
+    this.#extensionProvider = new provider.ExtensionProvider(extensionsFile, context.extension.extensionKind);
     this.#dataProviders = [
       new provider.SettingsProvider(),
       new provider.KeybindingsProvider(),
       new provider.SnippetsProvider(),
-      new provider.ExtensionProvider(this.#extensionFolder),
+      this.#extensionProvider,
     ];
   }
 
@@ -108,34 +125,72 @@ export class SyncService {
   }
 
   public watchForChanges(): Array<vscode.Disposable> {
-    const fileSystemWatcher = vscode.workspace.createFileSystemWatcher(
-      new vscode.RelativePattern(this.#userFolder, '{*.json,snippets/*.{json,code-snippets}'),
+    const disposables: Array<vscode.Disposable> = [];
+
+    const userWatcher = vscode.workspace.createFileSystemWatcher(
+      new vscode.RelativePattern(this.#userFolder, '{*.json,snippets/*.{json,code-snippets}}'),
       false,
       false,
       true
     );
+    disposables.push(
+      userWatcher.onDidCreate(() => {
+        this.backupDebounced();
+      }),
+      userWatcher.onDidChange(() => {
+        this.backupDebounced();
+      }),
+      userWatcher
+    );
 
-    return [
-      vscode.extensions.onDidChange(async () => {
-        if (vscode.window.state.focused && this.backupPath && !this.#isRestoring) {
-          logger.info('Extensions changed');
-          await this.backup({
-            providerId: provider.ExtensionProviderId,
-          });
+    // extensions.json of the local and (if reachable) the WSL installation
+    for (const file of this.#extensionProvider.getWatchFiles(this.backupPath)) {
+      const extensionsWatcher = vscode.workspace.createFileSystemWatcher(
+        new vscode.RelativePattern(vscode.Uri.joinPath(file, '..'), 'extensions.json'),
+        false,
+        false,
+        true
+      );
+      disposables.push(
+        extensionsWatcher.onDidCreate(this.extensionBackupDebounced),
+        extensionsWatcher.onDidChange(this.extensionBackupDebounced),
+        extensionsWatcher
+      );
+    }
+
+    disposables.push(
+      vscode.extensions.onDidChange(() => {
+        logger.info('Extensions changed');
+        this.extensionBackupDebounced();
+      })
+    );
+    return disposables;
+  }
+
+  private async acquireLock(lockUri: vscode.Uri): Promise<boolean> {
+    for (let attempt = 0; attempt < LOCK_RETRIES; attempt++) {
+      try {
+        const stat = await vscode.workspace.fs.stat(lockUri);
+        if (Date.now() - stat.mtime > LOCK_STALE_AFTER) {
+          logger.warn('stale lock file found, taking over');
+        } else {
+          // locked by another window, try again later
+          await new Promise<void>(resolve => setTimeout(resolve, LOCK_RETRY_DELAY));
+          continue;
         }
-      }),
-      fileSystemWatcher.onDidCreate(() => {
-        if (!this.#isRestoring) {
-          this.backupDebounced();
-        }
-      }),
-      fileSystemWatcher.onDidChange(() => {
-        if (!this.#isRestoring) {
-          this.backupDebounced();
-        }
-      }),
-      fileSystemWatcher,
-    ];
+      } catch {
+        // lock file does not exist
+      }
+      try {
+        await vscode.workspace.fs.writeFile(lockUri, new Uint8Array());
+        return true;
+      } catch (err) {
+        logger.warn('lock file was not created', err);
+        return false;
+      }
+    }
+    logger.warn('lock file exists');
+    return false;
   }
 
   private async runWithLock(action: (path: vscode.Uri) => Promise<void>) {
@@ -144,30 +199,19 @@ export class SyncService {
       return;
     }
     const lockUri = vscode.Uri.joinPath(this.backupPath, 'sync.lock');
-    try {
-      await vscode.workspace.fs.stat(lockUri);
-      logger.warn('lock file exists');
+    if (!(await this.acquireLock(lockUri))) {
       return;
-    } catch {
-      try {
-        await vscode.workspace.fs.writeFile(lockUri, new Uint8Array());
-      } catch (err) {
-        logger.warn('lock file was not created', err);
-        return;
-      }
     }
-    await action(this.backupPath);
     try {
+      await action(this.backupPath);
       // wait for 200ms before releasing lock
-      await new Promise<void>(resolve =>
-        setTimeout(() => {
-          resolve();
-        }, 200)
-      );
-      await vscode.workspace.fs.delete(lockUri);
-      return;
-    } catch (err) {
-      logger.error('lock file not deleted', err);
+      await new Promise<void>(resolve => setTimeout(resolve, 200));
+    } finally {
+      try {
+        await vscode.workspace.fs.delete(lockUri);
+      } catch (err) {
+        logger.error('lock file not deleted', err);
+      }
     }
   }
 }

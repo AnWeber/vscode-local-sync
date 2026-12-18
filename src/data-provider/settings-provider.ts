@@ -9,6 +9,7 @@ export class SettingsProvider implements DataProvider {
 
   #ignoreSettings: Array<string> = [
     'local-sync.backupPath',
+    'local-sync.wslPath',
     'local-sync.ignoreSettings',
     'local-sync.ignoreExtensions',
   ];
@@ -22,7 +23,6 @@ export class SettingsProvider implements DataProvider {
     }
 
     for (const setting of this.getIgnoreSettings()) {
-      // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
       delete settings[setting];
     }
     if (!dryRun) {
@@ -34,7 +34,7 @@ export class SettingsProvider implements DataProvider {
   }
 
   private getIgnoreSettings(): Array<string> {
-    return [...this.#ignoreSettings, ...(getConfigSetting().get<Array<string>>('local-sync.ignoreSettings') || [])];
+    return [...this.#ignoreSettings, ...(getConfigSetting().get<Array<string>>('ignoreSettings') ?? [])];
   }
 
   private getFilepath(path: vscode.Uri) {
