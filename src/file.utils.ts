@@ -6,12 +6,18 @@ import { logger } from './initOutputChannel';
 export async function readJsonContent<T>(path: vscode.Uri): Promise<T | undefined> {
   try {
     const stats = await vscode.workspace.fs.stat(path);
-    if (stats.type === vscode.FileType.File) {
-      const content = await vscode.workspace.fs.readFile(path);
-      const text = Buffer.from(content).toString('utf-8');
-      const result = parse(text) as T;
-      return result;
+    if (stats.type !== vscode.FileType.File) {
+      return undefined;
     }
+  } catch {
+    // file does not exist (or is not accessible)
+    return undefined;
+  }
+  try {
+    const content = await vscode.workspace.fs.readFile(path);
+    const text = Buffer.from(content).toString('utf-8');
+    const result = parse(text) as T;
+    return result;
   } catch (err) {
     logger.error('readJsonError', path, err);
   }
